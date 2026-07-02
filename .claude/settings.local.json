@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npx --yes skills find \"data dashboard EDA visualization\")",
+      "Bash(cd /c/Users/MADUP/Desktop/madupup 2>/dev/null && echo \"=== madupup 폴더 ===\" && ls -la; echo; echo \"=== Desktop CSV/Excel 파일 ===\"; find /c/Users/MADUP/Desktop -maxdepth 2 \\\\\\( -iname \"*.csv\" -o -iname \"*.xlsx\" -o -iname \"*.xls\" \\\\\\) 2>/dev/null | head -30)",
+      "Bash(taskkill //F //IM streamlit.exe)",
+      "Bash(pkill -f \"streamlit run\")"
+    ]
+  }
+}
