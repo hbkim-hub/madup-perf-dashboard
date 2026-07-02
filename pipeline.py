@@ -13,10 +13,18 @@ import duckdb
 import pandas as pd
 
 BASE_DIR = Path(__file__).parent
-CHANNEL_GLOB = (BASE_DIR / "data" / "channel" / "*.csv").as_posix()
-APPSFLYER_GLOB = (BASE_DIR / "data" / "appsflyer" / "*.csv").as_posix()
 
 JOIN_KEYS = ["일", "채널", "캠페인", "그룹", "소재"]
+
+
+def _glob_for(source: str) -> str:
+    """data/<source>/ 에 CSV가 있으면 그걸, 없으면 sample_data/<source>/ 로 폴백.
+    → 로컬은 실데이터(data/), 외부 배포는 실데이터가 .gitignore로 빠져
+      합성 샘플(sample_data/)로 자동 동작한다."""
+    real = BASE_DIR / "data" / source
+    if list(real.glob("*.csv")):
+        return (real / "*.csv").as_posix()
+    return (BASE_DIR / "sample_data" / source / "*.csv").as_posix()
 
 # 새 채널이 생기면 여기에 한 줄만 추가하세요 (appsflyer 미디어소스 → channel 채널명)
 MEDIA_SOURCE_TO_CHANNEL = {
@@ -37,13 +45,15 @@ def _mapping_case() -> str:
 def connect() -> duckdb.DuckDBPyConnection:
     """채널/앱스플라이어/조인/채널ROAS 뷰가 준비된 DuckDB 커넥션을 반환."""
     con = duckdb.connect()  # 인메모리
+    channel_glob = _glob_for("channel")
+    appsflyer_glob = _glob_for("appsflyer")
     con.execute(f"""
         CREATE OR REPLACE VIEW channel AS
-        SELECT * FROM read_csv_auto('{CHANNEL_GLOB}', header=true, union_by_name=true);
+        SELECT * FROM read_csv_auto('{channel_glob}', header=true, union_by_name=true);
 
         CREATE OR REPLACE VIEW appsflyer AS
         SELECT *, {_mapping_case()} AS "채널"
-        FROM read_csv_auto('{APPSFLYER_GLOB}', header=true, union_by_name=true);
+        FROM read_csv_auto('{appsflyer_glob}', header=true, union_by_name=true);
 
         CREATE OR REPLACE VIEW joined AS
         SELECT

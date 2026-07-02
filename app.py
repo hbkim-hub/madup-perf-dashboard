@@ -1,17 +1,18 @@
 # -*- coding: utf-8 -*-
-"""
-채널 x 앱스플라이어 통합 마케팅 대시보드
-실행:  run_dashboard.bat  (더블클릭)  또는
-       python -m streamlit run app.py
-새 날짜 파일을 폴더에 넣고 브라우저에서 'R' 또는 새로고침하면 자동 반영됩니다.
+"""데일리 퍼포먼스 대시보드 (데일리 브리핑 / 채널 / 소재 / 상세 4탭).
+실행: run_dashboard.bat  또는  python -m streamlit run app.py
 """
 import streamlit as st
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 
 import pipeline
+import dashboard_logic as dl
 
-st.set_page_config(page_title="마케팅 통합 대시보드", page_icon="📊", layout="wide")
+st.set_page_config(page_title="데일리 퍼포먼스 대시보드", page_icon="📊", layout="wide")
+
+PRESETS = {"어제": 1, "최근 7일": 7, "최근 28일": 28, "전체": None}
 
 
 @st.cache_data(ttl=60)
@@ -19,117 +20,139 @@ def load():
     return pipeline.build()
 
 
-# ── 데이터 로드 ─────────────────────────────────────────────
+def _fmt(v, kind=""):
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return "-"
+    if kind == "won":
+        return f"₩{v:,.0f}"
+    if kind == "pct":
+        return f"{v:,.1f}%"
+    return f"{v:,.0f}"
+
+
+def _delta_str(pct):
+    if pct is None:
+        return None
+    return f"{pct:+.0f}%"
+
+
 df = load()
 if df.empty:
-    st.error("데이터가 없습니다. 폴더에 *_channel.csv 파일을 넣어주세요.")
+    st.error("데이터가 없습니다. data/channel/ 에 CSV를 넣어주세요.")
     st.stop()
 
-st.title("📊 마케팅 통합 대시보드")
-c1, c2, c3 = st.columns([2, 2, 1])
-c1.caption(f"기간: {df['일'].min():%Y-%m-%d} ~ {df['일'].max():%Y-%m-%d}")
-c2.caption(f"총 {len(df):,} 행 · 파일 자동 통합")
-if c3.button("🔄 데이터 새로고침"):
+st.title("📊 데일리 퍼포먼스 대시보드")
+n_days = df["일"].nunique()
+top = st.columns([2, 2, 2, 1])
+top[0].caption(f"기간: {df['일'].min():%Y-%m-%d} ~ {df['일'].max():%Y-%m-%d} ({n_days}일)")
+top[1].caption("ROAS 기준: **AF 실측** (source of truth)")
+top[2].caption("정확도: 정확 (원본 합산)")
+if top[3].button("🔄 새로고침"):
     st.cache_data.clear()
     st.rerun()
 
-# ── 사이드바 필터 ───────────────────────────────────────────
+# ── 사이드바 필터 ──
 st.sidebar.header("필터")
-dmin, dmax = df["일"].min().date(), df["일"].max().date()
-date_range = st.sidebar.date_input("날짜", (dmin, dmax), min_value=dmin, max_value=dmax)
+preset = st.sidebar.radio("기간", list(PRESETS.keys()), index=1)
+dmax = df["일"].max()
+days = PRESETS[preset]
+start = None if days is None else (dmax - pd.Timedelta(days=days - 1))
 
 
-def _multiselect(label, col):
+def _ms(label, col):
     opts = sorted(df[col].dropna().unique().tolist())
     return st.sidebar.multiselect(label, opts, default=opts)
 
 
-sel_channel = _multiselect("채널", "채널")
-sel_campaign = _multiselect("캠페인", "캠페인")
-sel_group = _multiselect("그룹", "그룹")
+sel_ch = _ms("채널", "채널")
+sel_cmp = _ms("캠페인", "캠페인")
+sel_grp = _ms("그룹", "그룹")
 
-# ── 필터 적용 ──────────────────────────────────────────────
-f = df.copy()
-if isinstance(date_range, (list, tuple)) and len(date_range) == 2:
-    start, end = pd.to_datetime(date_range[0]), pd.to_datetime(date_range[1])
-    f = f[(f["일"] >= start) & (f["일"] <= end)]
-f = f[f["채널"].isin(sel_channel) & f["캠페인"].isin(sel_campaign) & f["그룹"].isin(sel_group)]
-
+f = dl.apply_filters(df, start=start, end=dmax, channels=sel_ch, campaigns=sel_cmp, groups=sel_grp)
 if f.empty:
-    st.warning("선택한 조건에 해당하는 데이터가 없습니다.")
+    st.warning("선택 조건에 해당하는 데이터가 없습니다.")
     st.stop()
 
+single_day = f["일"].nunique() < 2
+daily = dl.daily_metrics(f)
 
-# ── KPI 카드 ───────────────────────────────────────────────
-def agg_metrics(d):
-    imp, clk, cost = d["노출"].sum(), d["클릭"].sum(), d["비용"].sum()
-    signup, purch, rev = d["회원가입"].sum(), d["구매"].sum(), d["구매매출"].sum()
-    return {
-        "노출": imp, "클릭": clk, "비용": cost, "회원가입": signup,
-        "구매": purch, "구매매출": rev,
-        "CTR": clk / imp * 100 if imp else 0,
-        "CPC": cost / clk if clk else 0,
-        "CPA_구매": cost / purch if purch else 0,
-        "ROAS": rev / cost * 100 if cost else 0,
-    }
+tab0, tab1, tab2, tab3 = st.tabs(["🏠 데일리 브리핑", "📊 채널", "🎨 소재", "📋 상세"])
 
+# ── 탭 0: 데일리 브리핑 ──
+with tab0:
+    cards = [("비용", "won"), ("매출_af", "won"), ("ROAS_AF", "pct"), ("구매_af", "num")]
+    cols = st.columns(4)
+    labels = {"비용": "총 비용", "매출_af": "매출(AF)", "ROAS_AF": "ROAS_AF", "구매_af": "구매(AF)"}
+    for col, (key, kind) in zip(cols, cards):
+        d = dl.compute_deltas(daily, key)
+        col.metric(labels[key], _fmt(d["value"], kind), _delta_str(d["vs_prev_pct"]))
+        col.caption(f"vs 7일평균 {_delta_str(d['vs_7d_avg_pct']) or '-'}")
 
-m = agg_metrics(f)
-k = st.columns(5)
-k[0].metric("총 비용", f"₩{m['비용']:,.0f}")
-k[1].metric("총 구매매출", f"₩{m['구매매출']:,.0f}")
-k[2].metric("ROAS", f"{m['ROAS']:,.0f}%")
-k[3].metric("구매 CPA", f"₩{m['CPA_구매']:,.0f}")
-k[4].metric("CTR", f"{m['CTR']:.2f}%")
-k2 = st.columns(5)
-k2[0].metric("노출", f"{m['노출']:,.0f}")
-k2[1].metric("클릭", f"{m['클릭']:,.0f}")
-k2[2].metric("회원가입", f"{m['회원가입']:,.0f}")
-k2[3].metric("구매", f"{m['구매']:,.0f}")
-k2[4].metric("CPC", f"₩{m['CPC']:,.0f}")
+    st.subheader("추세")
+    if single_day:
+        st.info("추세선은 데이터가 2일 이상일 때 표시됩니다. (현재 1일)")
+    else:
+        fig = go.Figure()
+        fig.add_bar(x=daily["일"], y=daily["비용"], name="비용", yaxis="y2", opacity=0.3)
+        fig.add_trace(go.Scatter(x=daily["일"], y=daily["ROAS_AF"], name="ROAS_AF", mode="lines+markers"))
+        fig.update_layout(yaxis=dict(title="ROAS_AF(%)"),
+                          yaxis2=dict(title="비용", overlaying="y", side="right"),
+                          legend=dict(orientation="h"))
+        st.plotly_chart(fig, use_container_width=True)
 
-st.divider()
+    st.subheader("⚠️ 이상 플래그")
+    flags = dl.detect_flags(f)
+    if not flags:
+        st.success("이상 없음 ✅")
+    else:
+        icon = {"high": "🔴", "mid": "🟠", "info": "🔵"}
+        for fl in flags:
+            st.write(f"{icon.get(fl['severity'], '•')} {fl['message']}")
 
-# ── 탭 구성 ────────────────────────────────────────────────
-tab1, tab2, tab3, tab4 = st.tabs(["📈 추세", "🏆 채널·캠페인", "🎨 소재 분석", "📋 상세 데이터"])
-
+# ── 탭 1: 채널 ──
 with tab1:
-    daily = f.groupby("일").apply(lambda d: pd.Series(agg_metrics(d))).reset_index()
-    if len(daily) <= 1:
-        st.info("추세 그래프는 날짜가 2일 이상일 때 의미가 있습니다. (현재 데이터는 하루)")
-    metric_pick = st.selectbox("지표 선택", ["비용", "구매매출", "ROAS", "클릭", "노출", "구매", "CTR", "CPC"])
-    fig = px.line(daily, x="일", y=metric_pick, markers=True, title=f"일별 {metric_pick} 추세")
-    st.plotly_chart(fig, use_container_width=True)
+    latest_day = f[f["일"] == f["일"].max()]
+    ch_rows = []
+    for ch, g in latest_day.groupby("채널"):
+        m = dl.agg_metrics(g)
+        m["채널"] = ch
+        ch_rows.append(m)
+    ch_df = pd.DataFrame(ch_rows)
+    c = st.columns(2)
+    c[0].plotly_chart(px.bar(ch_df, x="채널", y="비용", color="채널", title="채널별 비용(최신일)"),
+                      use_container_width=True)
+    c[1].plotly_chart(px.bar(ch_df, x="채널", y="ROAS_AF", color="채널", title="채널별 ROAS_AF(최신일)"),
+                      use_container_width=True)
+    if not single_day:
+        ch_daily = []
+        for ch, g in f.groupby("채널"):
+            dd = dl.daily_metrics(g)
+            dd["채널"] = ch
+            ch_daily.append(dd)
+        ch_daily = pd.concat(ch_daily, ignore_index=True)
+        st.plotly_chart(px.line(ch_daily, x="일", y="ROAS_AF", color="채널", markers=True,
+                                title="채널별 ROAS_AF 추세"), use_container_width=True)
 
+# ── 탭 2: 소재 ──
 with tab2:
-    colA, colB = st.columns(2)
-    ch_agg = f.groupby("채널").apply(lambda d: pd.Series(agg_metrics(d))).reset_index()
-    figc = px.bar(ch_agg, x="채널", y="비용", color="채널", title="채널별 비용")
-    colA.plotly_chart(figc, use_container_width=True)
-    figr = px.bar(ch_agg, x="채널", y="ROAS", color="채널", title="채널별 ROAS(%)")
-    colB.plotly_chart(figr, use_container_width=True)
+    ranked, excluded = dl.rank_creatives(f)
+    if not ranked.empty:
+        st.plotly_chart(px.scatter(ranked, x="비용", y="매출_af", size="구매_af", color="ROAS_AF",
+                                    hover_name="소재", color_continuous_scale="RdYlGn",
+                                    title="소재 효율 (버블=구매, 색=ROAS_AF)"),
+                        use_container_width=True)
+    st.subheader("소재 순위 (ROAS_AF · 구매 1건 이하 제외)")
+    st.dataframe(ranked[["소재", "비용", "매출_af", "ROAS_AF", "구매_af"]], use_container_width=True)
+    if not excluded.empty:
+        st.caption(f"🔵 소량 제외 소재 {len(excluded)}개 (구매 ≤ {dl.THRESHOLDS['low_volume_purchase']})")
+        st.dataframe(excluded[["소재", "비용", "매출_af", "구매_af"]], use_container_width=True)
+    if not single_day:
+        fatigued = dl.detect_fatigue(f)
+        if fatigued:
+            st.warning("피로도 감지(ROAS 3시점 연속 하락): " + ", ".join(fatigued))
 
-    cmp_agg = f.groupby("캠페인").apply(lambda d: pd.Series(agg_metrics(d))).reset_index()
-    cmp_agg = cmp_agg.sort_values("구매매출", ascending=False)
-    figcmp = px.bar(cmp_agg, x="캠페인", y=["비용", "구매매출"], barmode="group",
-                    title="캠페인별 비용 vs 구매매출")
-    st.plotly_chart(figcmp, use_container_width=True)
-
+# ── 탭 3: 상세 ──
 with tab3:
-    cr_agg = f.groupby("소재").apply(lambda d: pd.Series(agg_metrics(d))).reset_index()
-    figsc = px.scatter(cr_agg, x="비용", y="구매매출", size="구매", color="ROAS",
-                       hover_name="소재", title="소재별 효율 (버블=구매수, 색=ROAS)",
-                       color_continuous_scale="RdYlGn")
-    st.plotly_chart(figsc, use_container_width=True)
-    st.subheader("소재 성과 순위 (ROAS 기준)")
-    show = cr_agg.sort_values("ROAS", ascending=False)[
-        ["소재", "비용", "구매매출", "ROAS", "구매", "CPA_구매", "CTR"]]
-    st.dataframe(show.style.format({
-        "비용": "₩{:,.0f}", "구매매출": "₩{:,.0f}", "ROAS": "{:,.0f}%",
-        "CPA_구매": "₩{:,.0f}", "CTR": "{:.2f}%"}), use_container_width=True)
-
-with tab4:
-    st.caption("필터가 적용된 전체 원본+파생지표 데이터")
     st.dataframe(f, use_container_width=True)
     st.download_button("⬇ CSV 다운로드", f.to_csv(index=False).encode("utf-8-sig"),
                        "dashboard_export.csv", "text/csv")
